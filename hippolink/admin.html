@@ -6,6 +6,7 @@
 <title>HippoLink 管理</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <style>
   :root{--bg:#0f1318;--panel:#171d25;--panel2:#1d2530;--line:#2a3440;--fg:#efe8f1;--muted:#8e9aa7;--accent:#e089ac;--ok:#9fd4a8;--warn:#e9c46a;--bad:#e27d7d}
   *{box-sizing:border-box}
@@ -92,6 +93,7 @@
         <p class="note">填角色名稱、勾陣營，按一下就會建立角色並產生玩家序號。產生的序號會存在這台裝置的這個瀏覽器裡，換裝置看不到，清除瀏覽資料也會不見，建議下載 CSV 備份。請只在自己的裝置使用。臥底請建立後到「臥底」分頁設定。</p>
         <label>角色名稱<input id="g_name" autocomplete="off" onkeydown="if(event.key==='Enter' && !event.isComposing) createChar()"></label>
         <div class="rowline" id="g_factions"></div>
+        <label>Discord ID（選填；同一位玩家的兩個角色填同一個，才能切換身分）<input id="g_discord" inputmode="numeric" autocomplete="off"></label>
         <button id="g_btn" onclick="createChar()">產生序號並建立角色</button>
         <p class="msg" id="genMsg"></p>
         <div id="genList"></div>
@@ -103,10 +105,12 @@
 
       <div class="panel">
         <h2>匯入名單</h2>
-        <p class="note">貼上序號產生器的 CSV（角色名稱,陣營,序號,Discord ID）。會先預覽，確認後才寫入。序號只會在你的瀏覽器裡轉成雜湊後才送出，確認完文字框會自動清空。臥底請匯入後到「臥底」分頁設定。</p>
-        <textarea id="csv" placeholder="角色名稱,陣營,序號,Discord ID"></textarea>
+        <p class="note">上傳表單回覆的 Excel 或 CSV。第一列要有「角色名稱」「陣營」「Discord ID」欄位，一列一個角色；序號會自動產生（如果有「序號」欄就沿用）。會先預覽，確認後才寫入。臥底請匯入後到「臥底」分頁設定。</p>
+        <input type="file" id="xlsxFile" accept=".xlsx,.xls,.csv" onchange="importFile(this)">
+        <p class="note">也可以直接貼上，每行：角色名稱,陣營,Discord ID</p>
+        <textarea id="csv" placeholder="角色名稱,陣營,Discord ID"></textarea>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button onclick="previewImport()">預覽</button>
+          <button onclick="previewImport()">預覽貼上的內容</button>
           <button class="ghost" id="commitBtn" onclick="commitImport()" disabled>確認匯入</button>
         </div>
         <p class="msg" id="importMsg"></p>
@@ -341,7 +345,7 @@ async function loadChars(){
       <div>
         <b>${esc(c.name)}</b> <span class="tag">${esc(FAC[c.faction] || c.faction)}</span> ${uc} ${dec} ${rev}
         <div class="note">
-          ${c.discord_id ? 'Discord：' + esc(c.discord_id) : '<span class="warn">未綁定</span>'}
+          ${realId(c.discord_id) ? 'Discord：' + esc(c.discord_id) : '<span class="warn">沒有 Discord ID</span>'}
           ・ 角色卡：${c.has_card ? '已填' : '未填'}
           ・ 序號：${c.code_status === 'active' ? '<span class="ok">有效</span>' : c.code_status ? '<span class="bad">已停用</span>' : '無'}
         </div>
@@ -429,39 +433,116 @@ function closeCard(){
   $('cardBody').innerHTML = '';
 }
 
-function parseCsv(text){
-  return text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
-    .filter((l, i) => !(i === 0 && l.startsWith('角色名稱')))
-    .map(l => { const p = l.split(',').map(s => s.trim()); return { name: p[0] || '', faction: p[1] || '', code: p[2] || '', discord: p[3] || '' }; });
-}
 async function sha256(text){
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
+// 後端要求每筆都要有 Discord ID，沒填時自動用佔位號碼：90 開頭的 19 位數，目前不會是任何真實帳號。
+// 每個角色各用一個，才不會被當成同一位玩家。
+function placeholderId(){
+  return '90' + [...crypto.getRandomValues(new Uint32Array(17))].map(n => n % 10).join('');
+}
+const realId = id => !!id && !/^90\d{17}$/.test(id);
+const cleanId = v => String(v ?? '').trim().replace(/^<@!?(\d+)>$/, '$1');
+const factionKey = v => {
+  const t = String(v ?? '').trim();
+  const alias = { '員工': 'employee', '解憂者': 'employee', '市民': 'citizen' };
+  return FAC[t] ? t : Object.keys(FAC).find(k => FAC[k] === t) || alias[t] || t;
+};
+
+/* ===== 匯入 ===== */
+function resetImport(){
+  PENDING = []; $('commitBtn').disabled = true; $('importPreview').innerHTML = '';
+}
+// 第一列是欄位名稱時依名稱找欄位，表單多出的時間戳記等欄位會忽略
+function toRows(table){
+  const head = (table[0] || []).map(h => String(h ?? '').trim());
+  const find = re => head.findIndex(h => re.test(h));
+  const col = { name: find(/角色.*(名|姓名)|^(姓名|名稱)$/), faction: find(/陣營/), discord: find(/discord|dc\s*id/i), code: find(/序號/) };
+  if(col.name < 0 || col.faction < 0 || col.discord < 0) return null;
+  return table.slice(1).map(r => ({
+    name: String(r[col.name] ?? '').trim(),
+    faction: String(r[col.faction] ?? '').trim(),
+    discord: r[col.discord],
+    code: col.code < 0 ? '' : String(r[col.code] ?? '').trim(),
+  })).filter(r => r.name || r.faction || r.discord);
+}
+async function importFile(input){
+  const file = input.files && input.files[0];
+  if(!file) return;
+  resetImport();
+  try{
+    if(typeof XLSX === 'undefined') throw new Error('Excel 讀取元件沒有載入，請重新整理');
+    const buf = await file.arrayBuffer();
+    // CSV 一律當文字讀，長數字才不會被改掉
+    const wb = /\.csv$/i.test(file.name)
+      ? XLSX.read(new TextDecoder('utf-8').decode(buf), { type: 'string', raw: true })
+      : XLSX.read(buf, { type: 'array' });
+    const table = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: '' });
+    const rows = toRows(table);
+    if(!rows) say($('importMsg'), '找不到欄位。第一列需要有「角色名稱」「陣營」「Discord ID」');
+    else await stage(rows);
+  }catch(e){
+    say($('importMsg'), '讀取失敗：' + e.message);
+  }
+  input.value = '';
+}
 async function previewImport(){
-  const rows = parseCsv($('csv').value);
+  resetImport();
+  const table = $('csv').value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(l => l.split(/[,\t]/).map(c => c.trim()));
+  if(table.length && !table[0].some(c => /陣營/.test(c))) table.unshift(['角色名稱', '陣營', 'Discord ID']);
+  const rows = toRows(table);
+  if(!rows){ say($('importMsg'), '欄位名稱需要有「角色名稱」「陣營」「Discord ID」'); return; }
+  await stage(rows);
+}
+async function stage(rows){
   if(!rows.length){ say($('importMsg'), '名單是空的'); return; }
-  PENDING = await Promise.all(rows.map(async r => ({
-    name: r.name, faction: r.faction, discord: r.discord,
-    hash: await sha256(r.code.toUpperCase()),
-  })));
-  const r = await adminApi('import-preview', { rows: PENDING });
-  if(!r.ok){ say($('importMsg'), r.data.error || '預覽失敗'); return; }
-  const okCount = r.data.rows.filter(x => x.ok).length;
-  $('importPreview').innerHTML = r.data.rows.map(x => `
+  const used = {};
+  const list = rows.map(r => {
+    const id = cleanId(r.discord);
+    const x = { name: r.name, faction: factionKey(r.faction), code: (r.code || newCode()).toUpperCase(), discord: id, error: '' };
+    if(!x.name) x.error = '沒有角色名稱';
+    // Excel 的數字格式只保留 15 位，長 ID 後面幾碼會變掉
+    else if(typeof r.discord === 'number' && r.discord > 999999999999999) x.error = 'Discord ID 被 Excel 存成數字，尾數已失真。請改用 CSV，或把該欄設為文字後重新貼上';
+    else if(id && !/^\d{17,20}$/.test(id)) x.error = 'Discord ID 應為 17 到 20 位數字';
+    else if(id){ used[id] = (used[id] || 0) + 1; if(used[id] > 2) x.error = '同一個 Discord ID 超過兩個角色'; }
+    if(!id) x.discord = placeholderId();
+    return x;
+  });
+  const good = list.filter(x => !x.error);
+  if(good.length){
+    const send = await Promise.all(good.map(async x => ({ name: x.name, faction: x.faction, discord: x.discord, hash: await sha256(x.code) })));
+    const r = await adminApi('import-preview', { rows: send });
+    if(!r.ok){ say($('importMsg'), r.data.error || '預覽失敗'); return; }
+    if(r.data.rows.length !== good.length){ say($('importMsg'), '後端回傳的筆數對不上，已停止匯入'); return; }
+    good.forEach((x, i) => {
+      if(r.data.rows[i].ok) PENDING.push({ ...x, send: send[i] });
+      else x.error = r.data.rows[i].reason || '無法匯入';
+    });
+  }
+  $('importPreview').innerHTML = list.map(x => `
     <div class="row">
-      <div>${esc(x.name)} <span class="tag">${esc(FAC[x.faction] || x.faction)}</span></div>
-      <span class="${x.ok ? 'ok' : 'bad'}">${x.ok ? '可匯入' : esc(x.reason)}</span>
+      <div>${esc(x.name)} <span class="tag">${esc(FAC[x.faction] || x.faction)}</span>
+        <div class="note">${realId(x.discord) ? 'Discord：' + esc(x.discord) : '沒有 Discord ID'}</div></div>
+      <span class="${x.error ? 'bad' : 'ok'}">${x.error ? esc(x.error) : '可匯入'}</span>
     </div>`).join('');
-  say($('importMsg'), `共 ${rows.length} 筆，可匯入 ${okCount} 筆`, okCount > 0);
-  $('commitBtn').disabled = okCount === 0;
+  say($('importMsg'), `共 ${list.length} 筆，可匯入 ${PENDING.length} 筆`, PENDING.length > 0);
+  $('commitBtn').disabled = !PENDING.length;
 }
 async function commitImport(){
   $('commitBtn').disabled = true;
-  const r = await adminApi('import-commit', { rows: PENDING });
-  if(!r.ok){ say($('importMsg'), r.data.error || '匯入失敗'); $('commitBtn').disabled = false; return; }
-  say($('importMsg'), `已匯入 ${r.data.created} 筆`, true);
-  $('csv').value = ''; $('importPreview').innerHTML = ''; PENDING = [];
+  const batch = PENDING;
+  const r = await adminApi('import-commit', { rows: batch.map(x => x.send) });
+  const unsure = !r.ok && (r.status === 0 || r.status >= 500);
+  if(!r.ok && !unsure){ say($('importMsg'), r.data.error || '匯入失敗'); $('commitBtn').disabled = false; return; }
+  const partial = unsure || r.data.created !== batch.length;
+  MADE.unshift(...batch.map(x => ({ name: x.name, faction: x.faction, code: x.code, discord: x.discord, unsure: partial })));
+  const saved = saveMade();
+  renderMade();
+  let msg = partial ? '有些角色可能沒有寫入，請對照「角色一覽」' : `已匯入 ${batch.length} 筆，序號在上方清單`;
+  if(!saved) msg += '。這個瀏覽器無法儲存序號，請立刻下載 CSV';
+  say($('importMsg'), msg, !partial && saved);
+  $('csv').value = ''; resetImport();
   loadChars();
 }
 
@@ -488,11 +569,14 @@ async function createChar(){
   if(!name){ say($('genMsg'), '請輸入角色名稱'); return; }
   if(/[,\r\n]/.test(name)){ say($('genMsg'), '角色名稱不能有半形逗號'); return; }
   if(!picked){ say($('genMsg'), '請勾選陣營'); return; }
+  const typed = cleanId($('g_discord').value);
+  if(typed && !/^\d{17,20}$/.test(typed)){ say($('genMsg'), 'Discord ID 應為 17 到 20 位數字'); return; }
   btn.disabled = true;
   say($('genMsg'), '建立中…');
   try{
     const code = newCode();
-    const rows = [{ name, faction: picked.value, discord: '', hash: await sha256(code) }];
+    const discord = typed || placeholderId();
+    const rows = [{ name, faction: picked.value, discord, hash: await sha256(code) }];
     const pre = await adminApi('import-preview', { rows });
     if(!pre.ok){ say($('genMsg'), pre.data.error || '建立失敗'); return; }
     const row = pre.data.rows[0];
@@ -502,13 +586,13 @@ async function createChar(){
     const unsure = !r.ok && (r.status === 0 || r.status >= 500);
     if(!r.ok && !unsure){ say($('genMsg'), r.data.error || '建立失敗'); return; }
     if(r.ok && !r.data.created){ say($('genMsg'), '沒有建立任何角色'); return; }
-    MADE.unshift({ name, faction: picked.value, code, unsure });
+    MADE.unshift({ name, faction: picked.value, code, discord, unsure });
     const saved = saveMade();
     renderMade();
     if(unsure){ say($('genMsg'), '不確定有沒有寫入，請看下方「角色一覽」。如果角色有出現，就使用這組序號。'); }
     else {
       say($('genMsg'), saved ? `已建立「${name}」` : `已建立「${name}」，但這個瀏覽器無法儲存序號，請立刻複製`, saved);
-      $('g_name').value = ''; $('g_name').focus();
+      $('g_name').value = ''; $('g_discord').value = ''; $('g_name').focus();
     }
     loadChars();
   } finally {
@@ -520,7 +604,7 @@ function renderMade(){
   $('genList').innerHTML = MADE.map((m, i) => `
     <div class="row">
       <div><b>${esc(m.name)}</b> <span class="tag">${esc(FAC[m.faction] || m.faction)}</span> ${m.unsure ? '<span class="tag warn">待確認</span>' : ''}
-        <div class="fn">${esc(m.code)}</div></div>
+        <div class="fn">${esc(m.code)}</div>${realId(m.discord) ? `<div class="note">Discord：${esc(m.discord)}</div>` : ''}</div>
       <span class="rowline">
         <button class="ghost" onclick="copyText(MADE[${i}].code)">複製</button>
         <button class="danger" onclick="forgetCode(${i})">刪除紀錄</button>
@@ -543,7 +627,7 @@ function copyAllCodes(){
 function downloadCodes(){
   // 開頭是公式符號的欄位加上單引號，避免試算表把它當公式執行
   const safe = v => /^[=+\-@]/.test(v) ? "'" + v : v;
-  const lines = ['角色名稱,陣營,序號', ...MADE.map(m => [safe(m.name), FAC[m.faction], m.code].join(','))];
+  const lines = ['角色名稱,陣營,序號,Discord ID', ...MADE.map(m => [safe(m.name), FAC[m.faction] || m.faction, safe(m.code), realId(m.discord) ? m.discord : ''].map(v => '"' + String(v).replace(/"/g, '""') + '"').join(','))];
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv' }));
   a.download = 'hippolink_codes.csv';
