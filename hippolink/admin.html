@@ -17,7 +17,7 @@
   .msg{font-size:13px;min-height:1.2em;margin:0;color:var(--warn)} .msg.ok{color:var(--ok)}
   input,textarea,select{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--fg);padding:9px 11px;font:inherit;min-width:0}
   textarea{min-height:90px;resize:vertical}
-  input[type=checkbox]{width:auto}
+  input[type=checkbox],input[type=radio]{width:auto}
   label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--muted);min-width:0}
   label.check{flex-direction:row;align-items:center;gap:8px;color:var(--fg);font-size:14px}
   button{background:var(--accent);color:#1a1014;border:0;padding:9px 14px;font-weight:700;cursor:pointer}
@@ -87,6 +87,20 @@
 
     <!-- 角色與序號 -->
     <section id="tab-chars" class="stack">
+      <div class="panel">
+        <h2>新增角色（自動產生序號）</h2>
+        <p class="note">填角色名稱、勾陣營，按一下就會建立角色並產生玩家序號。產生的序號會存在這台裝置的這個瀏覽器裡，換裝置看不到，清除瀏覽資料也會不見，建議下載 CSV 備份。請只在自己的裝置使用。臥底請建立後到「臥底」分頁設定。</p>
+        <label>角色名稱<input id="g_name" autocomplete="off" onkeydown="if(event.key==='Enter' && !event.isComposing) createChar()"></label>
+        <div class="rowline" id="g_factions"></div>
+        <button id="g_btn" onclick="createChar()">產生序號並建立角色</button>
+        <p class="msg" id="genMsg"></p>
+        <div id="genList"></div>
+        <div class="rowline" id="genActions" hidden>
+          <button class="ghost" onclick="copyAllCodes()">全部複製</button>
+          <button class="ghost" onclick="downloadCodes()">下載 CSV</button>
+        </div>
+      </div>
+
       <div class="panel">
         <h2>匯入名單</h2>
         <p class="note">貼上序號產生器的 CSV（角色名稱,陣營,序號,Discord ID）。會先預覽，確認後才寫入。序號只會在你的瀏覽器裡轉成雜湊後才送出，確認完文字框會自動清空。臥底請匯入後到「臥底」分頁設定。</p>
@@ -246,6 +260,7 @@ const KEY = 'sb_publishable_jO7lG-qxUbq1t2bK5R23Fw_u7zVMivM';
 const LS = 'lyaeus.admin.v1';
 const PUB_LS = 'lyaeus.publishers.v1';
 const REVEAL_LS = 'lyaeus.reveal.v1';
+const CODES_LS = 'lyaeus.codes.v1';
 const FNS = ['admin', 'undercover', 'get-state', 'submit', 'save-card', 'claim-code', 'declare-undercover', 'push-subscribe', 'push-send'];
 const FAC = { employee: '解憂者員工', enforcer: '執法者', citizen: '一般市民', rebel: '反抗者', other: '其他' };
 const KIND = { announcement: '公告', puzzle: '解謎', vote: '投票' };
@@ -297,6 +312,7 @@ async function login(){
 function start(){ $('login').hidden = true; $('app').hidden = false; renderPubList(); tab('chars'); }
 function logout(){
   CODE = null;
+  $('g_name').value = ''; say($('genMsg'), '');
   try{ localStorage.removeItem(LS); }catch(e){}
   $('app').hidden = true; $('login').hidden = false;
 }
@@ -448,6 +464,93 @@ async function commitImport(){
   $('csv').value = ''; $('importPreview').innerHTML = ''; PENDING = [];
   loadChars();
 }
+
+/* ===== 序號產生器 ===== */
+// 32 個字元（去掉容易看錯的 0 O 1 I）；256 可被 32 整除，每個字元機率相同
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+let MADE = [];
+try{ const v = JSON.parse(localStorage.getItem(CODES_LS)); if(Array.isArray(v)) MADE = v; }catch(e){}
+function saveMade(){
+  try{ localStorage.setItem(CODES_LS, JSON.stringify(MADE)); return true; }catch(e){ return false; }
+}
+function newCode(){
+  const s = [...crypto.getRandomValues(new Uint8Array(12))].map(n => CODE_CHARS[n % 32]).join('');
+  return `HL-${s.slice(0, 4)}-${s.slice(4, 8)}-${s.slice(8)}`;
+}
+$('g_factions').innerHTML = Object.entries(FAC).map(([k, v]) =>
+  `<label class="check"><input type="radio" name="g_faction" value="${k}"> ${esc(v)}</label>`).join('');
+
+async function createChar(){
+  const btn = $('g_btn');
+  if(btn.disabled) return;
+  const name = $('g_name').value.trim();
+  const picked = document.querySelector('input[name="g_faction"]:checked');
+  if(!name){ say($('genMsg'), '請輸入角色名稱'); return; }
+  if(/[,\r\n]/.test(name)){ say($('genMsg'), '角色名稱不能有半形逗號'); return; }
+  if(!picked){ say($('genMsg'), '請勾選陣營'); return; }
+  btn.disabled = true;
+  say($('genMsg'), '建立中…');
+  try{
+    const code = newCode();
+    const rows = [{ name, faction: picked.value, discord: '', hash: await sha256(code) }];
+    const pre = await adminApi('import-preview', { rows });
+    if(!pre.ok){ say($('genMsg'), pre.data.error || '建立失敗'); return; }
+    const row = pre.data.rows[0];
+    if(!row.ok){ say($('genMsg'), '無法建立：' + row.reason); return; }
+    const r = await adminApi('import-commit', { rows });
+    // 連線中斷或伺服器錯誤時，資料可能已經寫入，序號要留著
+    const unsure = !r.ok && (r.status === 0 || r.status >= 500);
+    if(!r.ok && !unsure){ say($('genMsg'), r.data.error || '建立失敗'); return; }
+    if(r.ok && !r.data.created){ say($('genMsg'), '沒有建立任何角色'); return; }
+    MADE.unshift({ name, faction: picked.value, code, unsure });
+    const saved = saveMade();
+    renderMade();
+    if(unsure){ say($('genMsg'), '不確定有沒有寫入，請看下方「角色一覽」。如果角色有出現，就使用這組序號。'); }
+    else {
+      say($('genMsg'), saved ? `已建立「${name}」` : `已建立「${name}」，但這個瀏覽器無法儲存序號，請立刻複製`, saved);
+      $('g_name').value = ''; $('g_name').focus();
+    }
+    loadChars();
+  } finally {
+    btn.disabled = false;
+  }
+}
+function renderMade(){
+  $('genActions').hidden = !MADE.length;
+  $('genList').innerHTML = MADE.map((m, i) => `
+    <div class="row">
+      <div><b>${esc(m.name)}</b> <span class="tag">${esc(FAC[m.faction] || m.faction)}</span> ${m.unsure ? '<span class="tag warn">待確認</span>' : ''}
+        <div class="fn">${esc(m.code)}</div></div>
+      <span class="rowline">
+        <button class="ghost" onclick="copyText(MADE[${i}].code)">複製</button>
+        <button class="danger" onclick="forgetCode(${i})">刪除紀錄</button>
+      </span>
+    </div>`).join('');
+}
+function forgetCode(i){
+  if(!confirm(`確定要刪除「${MADE[i].name}」的序號紀錄？刪除後查不回來。\n（角色和序號本身仍然有效）`)) return;
+  MADE.splice(i, 1);
+  saveMade();
+  renderMade();
+}
+async function copyText(text){
+  try{ await navigator.clipboard.writeText(text); say($('genMsg'), '已複製', true); }
+  catch(e){ say($('genMsg'), '無法自動複製，請手動選取序號'); }
+}
+function copyAllCodes(){
+  copyText(MADE.map(m => `${m.name}\t${FAC[m.faction]}\t${m.code}`).join('\n'));
+}
+function downloadCodes(){
+  // 開頭是公式符號的欄位加上單引號，避免試算表把它當公式執行
+  const safe = v => /^[=+\-@]/.test(v) ? "'" + v : v;
+  const lines = ['角色名稱,陣營,序號', ...MADE.map(m => [safe(m.name), FAC[m.faction], m.code].join(','))];
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv' }));
+  a.download = 'hippolink_codes.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+renderMade();
 
 /* ===== 臥底 ===== */
 async function loadUC(){
