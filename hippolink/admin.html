@@ -105,13 +105,14 @@
 
       <div class="panel">
         <h2>匯入名單</h2>
-        <p class="note">上傳表單回覆的 Excel 或 CSV。第一列要有「角色名稱」「陣營」「Discord ID」欄位，一列一個角色；序號會自動產生（如果有「序號」欄就沿用）。會先預覽，確認後才寫入。臥底請匯入後到「臥底」分頁設定。</p>
+        <p class="note">上傳表單回覆的 Excel 或 CSV。第一列要有「角色名稱」「陣營」「Discord ID」欄位，一列一個角色；序號會自動產生（如果有「序號」欄就沿用）。會先預覽，確認後才寫入。名稱已經存在的角色會略過，不會重建或換序號。臥底請匯入後到「臥底」分頁設定。</p>
         <input type="file" id="xlsxFile" accept=".xlsx,.xls,.csv" onchange="importFile(this)">
         <p class="note">也可以直接貼上，每行：角色名稱,陣營,Discord ID</p>
         <textarea id="csv" placeholder="角色名稱,陣營,Discord ID"></textarea>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button onclick="previewImport()">預覽貼上的內容</button>
           <button class="ghost" id="commitBtn" onclick="commitImport()" disabled>確認匯入</button>
+          <button class="ghost" onclick="clearImport()">清除</button>
         </div>
         <p class="msg" id="importMsg"></p>
         <div id="importPreview"></div>
@@ -450,6 +451,21 @@ const factionKey = v => {
   return FAC[t] ? t : Object.keys(FAC).find(k => FAC[k] === t) || alias[t] || t;
 };
 
+/* ===== 重複檢查：以角色名稱判斷 ===== */
+const nameKey = n => String(n ?? '').normalize('NFKC').trim().toLowerCase();
+// 每次都向後端重新讀取；讀不到就回傳 null，呼叫端要停止建立
+async function existingNames(){
+  const r = await adminApi('list-characters');
+  if(!r.ok) return null;
+  CHARS = r.data.items;
+  return new Set(CHARS.map(c => nameKey(c.name)));
+}
+function clearImport(){
+  $('csv').value = ''; $('xlsxFile').value = '';
+  resetImport();
+  say($('importMsg'), '');
+}
+
 /* ===== 匯入 ===== */
 function resetImport(){
   PENDING = []; $('commitBtn').disabled = true; $('importPreview').innerHTML = '';
@@ -497,16 +513,22 @@ async function previewImport(){
 }
 async function stage(rows){
   if(!rows.length){ say($('importMsg'), '名單是空的'); return; }
-  const used = {};
+  const taken = await existingNames();
+  if(!taken){ say($('importMsg'), '讀不到現有角色，無法檢查重複，請稍後再試'); return; }
+  const used = {}, seen = new Set();
   const list = rows.map(r => {
     const id = cleanId(r.discord);
     const x = { name: r.name, faction: factionKey(r.faction), code: (r.code || newCode()).toUpperCase(), discord: id, error: '' };
+    const key = nameKey(x.name);
     if(!x.name) x.error = '沒有角色名稱';
+    else if(taken.has(key)){ x.skip = '已存在，略過'; x.error = x.skip; }
+    else if(seen.has(key)){ x.skip = '名單內重複，略過'; x.error = x.skip; }
     // Excel 的數字格式只保留 15 位，長 ID 後面幾碼會變掉
     else if(typeof r.discord === 'number' && r.discord > 999999999999999) x.error = 'Discord ID 被 Excel 存成數字，尾數已失真。請改用 CSV，或把該欄設為文字後重新貼上';
     else if(id && !/^\d{17,20}$/.test(id)) x.error = 'Discord ID 應為 17 到 20 位數字';
     else if(id){ used[id] = (used[id] || 0) + 1; if(used[id] > 2) x.error = '同一個 Discord ID 超過兩個角色'; }
     if(!id) x.discord = placeholderId();
+    if(x.name && !x.error) seen.add(key);
     return x;
   });
   const good = list.filter(x => !x.error);
@@ -524,14 +546,18 @@ async function stage(rows){
     <div class="row">
       <div>${esc(x.name)} <span class="tag">${esc(FAC[x.faction] || x.faction)}</span>
         <div class="note">${realId(x.discord) ? 'Discord：' + esc(x.discord) : '沒有 Discord ID'}</div></div>
-      <span class="${x.error ? 'bad' : 'ok'}">${x.error ? esc(x.error) : '可匯入'}</span>
+      <span class="${x.skip ? 'warn' : x.error ? 'bad' : 'ok'}">${x.error ? esc(x.error) : '可匯入'}</span>
     </div>`).join('');
-  say($('importMsg'), `共 ${list.length} 筆，可匯入 ${PENDING.length} 筆`, PENDING.length > 0);
+  const skipped = list.filter(x => x.skip).length;
+  say($('importMsg'), `共 ${list.length} 筆，可匯入 ${PENDING.length} 筆${skipped ? `，重複略過 ${skipped} 筆` : ''}`, PENDING.length > 0);
   $('commitBtn').disabled = !PENDING.length;
 }
 async function commitImport(){
   $('commitBtn').disabled = true;
-  const batch = PENDING;
+  const taken = await existingNames();
+  if(!taken){ say($('importMsg'), '讀不到現有角色，沒有匯入，請再按一次'); $('commitBtn').disabled = false; return; }
+  const batch = PENDING.filter(x => !taken.has(nameKey(x.name)));
+  if(!batch.length){ resetImport(); say($('importMsg'), '這些角色都已經存在，沒有匯入'); return; }
   const r = await adminApi('import-commit', { rows: batch.map(x => x.send) });
   const unsure = !r.ok && (r.status === 0 || r.status >= 500);
   if(!r.ok && !unsure){ say($('importMsg'), r.data.error || '匯入失敗'); $('commitBtn').disabled = false; return; }
@@ -574,6 +600,9 @@ async function createChar(){
   btn.disabled = true;
   say($('genMsg'), '建立中…');
   try{
+    const taken = await existingNames();
+    if(!taken){ say($('genMsg'), '讀不到現有角色，無法檢查重複，請稍後再試'); return; }
+    if(taken.has(nameKey(name))){ say($('genMsg'), `「${name}」已經存在，沒有重新建立`); return; }
     const code = newCode();
     const discord = typed || placeholderId();
     const rows = [{ name, faction: picked.value, discord, hash: await sha256(code) }];
