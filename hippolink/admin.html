@@ -64,6 +64,19 @@
   .pre{white-space:pre-wrap}
   @media (max-width:480px){.grid2,.grid3{grid-template-columns:1fr} .tiles{grid-template-columns:repeat(3,minmax(0,1fr))} .kv{grid-template-columns:90px minmax(0,1fr)}}
   [hidden]{display:none!important}
+  /* ===== 電腦版（寬螢幕）：手機版面不受影響 ===== */
+  @media (min-width:900px){
+    .wrap{width:100%;max-width:1180px}
+    #login{width:100%;max-width:620px;margin:0 auto}
+    #tab-chars,#tab-news{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}
+    /* 角色與序號：上排產生器＋匯入，下方角色卡與一覽佔整排 */
+    #tab-chars > .panel:nth-child(n+3){grid-column:1 / -1}
+    #charList,#genList{max-height:60vh;overflow-y:auto}
+    /* 公告：左邊編輯表單，右邊結果、內容列表與紀錄 */
+    #tab-news > .panel{grid-column:2}
+    #tab-news > .panel:first-child{grid-column:1;grid-row:1 / span 3}
+    #ucList{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+  }
 </style>
 </head>
 <body>
